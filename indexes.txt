@@ -1,0 +1,90 @@
+Индексы для оптимизации SQL-запросов
+=====================================
+
+Таблица orders может содержать большое количество строк, поэтому индексы
+на внешних ключах и полях фильтрации критически важны.
+
+
+1. Запрос a — клиенты без заказов за последние 7 дней
+-------------------------------------------------------
+
+CREATE INDEX idx_orders_date_customer ON orders (order_date, customer_id);
+
+Обоснование:
+Подзапрос сначала фильтрует заказы по диапазону дат
+(order_date >= DATE('now', '-7 days')), затем выбирает DISTINCT customer_id.
+Индекс (order_date, customer_id) оптимален для такого порядка операций:
+  - order_date на первой позиции позволяет выполнить range scan по диапазону
+    дат без полного сканирования таблицы orders;
+  - customer_id на второй позиции даёт covering index: после фильтрации по дате
+    SQLite сразу получает customer_id без обращения к основной таблице.
+
+Альтернатива (customer_id, order_date) эффективна при поиске заказов
+конкретного клиента за период, но хуже подходит для данного подзапроса,
+где фильтрация начинается с даты, а не с клиента.
+
+
+2. Запрос b — топ-5 клиентов по количеству заказов
+---------------------------------------------------
+
+CREATE INDEX idx_orders_customer_id ON orders (customer_id);
+
+Обоснование:
+Запрос выполняет JOIN orders по customer_id и GROUP BY customer_id с COUNT(*).
+Индекс на customer_id ускоряет:
+  - соединение таблиц clients и orders (поиск всех заказов клиента);
+  - агрегацию COUNT(*) — SQLite может использовать индекс для подсчёта строк
+    по каждому customer_id без полного сканирования таблицы orders.
+
+
+3. Запрос c — топ-10 клиентов по сумме заказов
+------------------------------------------------
+
+CREATE INDEX idx_orders_customer_item ON orders (customer_id, item_id);
+
+Обоснование:
+Запрос соединяет orders с clients (по customer_id) и merchandise (по item_id),
+затем группирует по customer_id и суммирует price. Составной индекс
+(customer_id, item_id) оптимален для:
+  - быстрого поиска всех заказов конкретного клиента;
+  - получения item_id без чтения всей строки orders (covering index),
+    что ускоряет последующий JOIN с merchandise для получения price.
+
+Дополнительно (опционально):
+
+CREATE INDEX idx_merchandise_id_price ON merchandise (id, price);
+
+Обоснование:
+Покрывающий индекс на merchandise позволяет получить price при JOIN по id
+без обращения к основной таблице merchandise. Полезен при большом каталоге
+товаров.
+
+
+4. Запрос d — товары без доставленных заказов (status = 'complete')
+--------------------------------------------------------------------
+
+CREATE INDEX idx_orders_item_status ON orders (item_id, status);
+
+Обоснование:
+Подзапрос фильтрует заказы по status = 'complete' и выбирает DISTINCT item_id.
+Составной индекс (item_id, status) позволяет:
+  - быстро найти все complete-заказы для каждого товара;
+  - эффективно выполнить NOT IN / anti-join в основном запросе.
+Индекс с обратным порядком (status, item_id) тоже возможен, но (item_id, status)
+лучше подходит для anti-join: основной запрос итерирует по merchandise.id
+и проверяет наличие complete-заказов.
+
+
+Сводная таблица команд
+----------------------
+
+CREATE INDEX idx_orders_date_customer ON orders (order_date, customer_id);
+CREATE INDEX idx_orders_customer_id ON orders (customer_id);
+CREATE INDEX idx_orders_customer_item ON orders (customer_id, item_id);
+CREATE INDEX idx_orders_item_status ON orders (item_id, status);
+CREATE INDEX idx_merchandise_id_price ON merchandise (id, price);
+
+Примечание: индекс idx_orders_customer_id перекрывается левым префиксом
+idx_orders_customer_item. В production-среде можно оставить только составные
+индексы (order_date, customer_id) и (customer_id, item_id), так как SQLite
+может использовать левый префикс (customer_id, item_id) для запроса b.
